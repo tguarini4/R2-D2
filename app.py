@@ -25,6 +25,26 @@ LPWM_DOME = 24
 RPWM_DOME = 25
 
 # ============================================================
+# ===== DOME ENCODER (NeveRest built-in quadrature encoder) =====
+# NeveRest 20:1 gearbox: 7 PPR at the motor shaft x4 (quadrature
+# decode) x20 (gear ratio) = 560 counts per revolution at the
+# dome output shaft. Update DOME_COUNTS_PER_REV if you swap to a
+# different NeveRest gear ratio.
+#
+# WIRING SAFETY: the encoder's Channel A/B signal swings up to
+# whatever voltage powers its Vcc pin. Raspberry Pi GPIO is
+# 3.3V-only (NOT 5V tolerant) - power the encoder's Vcc from the
+# Pi's 3.3V pin, not 5V, unless you add a level shifter first.
+# Use external ~10k pull-up resistors to 3.3V on A and B for
+# clean fast edges - the Pi's internal pull-ups (enabled below as
+# a backup) are too weak on their own at higher dome speeds.
+# ============================================================
+ENCODER_A = 17
+ENCODER_B = 27
+DOME_COUNTS_PER_REV = 560
+ENCODER_INVERT = False   # flip to True if degrees count backwards vs. rotate_dome_right
+
+# ============================================================
 # ===== 2-3-2 LEG ACTUATORS (BTS7960 x2 - one per actuator) =====
 # Two mirrored 12V linear actuators, each on its OWN BTS7960
 # driver - electrically independent, but commanded together in
@@ -71,6 +91,7 @@ STATIC_PATH = os.path.join(os.path.dirname(__file__), 'static')
 # Thread safety
 motor_lock = Lock()
 audio_lock = Lock()
+encoder_lock = Lock()
 
 # Track current state
 current_state = {
@@ -78,6 +99,8 @@ current_state = {
     "speed": 0,
     "dome_direction": "stop",
     "dome_speed": 0,
+    "dome_degrees": 0.0,
+    "dome_seeking": False,
     "actuator_state": "stopped",   # stopped / extending / retracting
     "screw_state": "stop",         # stop / up / down
     "volume": 80
@@ -97,6 +120,14 @@ drive_ramp_stop_event = Event()
 drive_ramp_thread = None
 current_drive_speed = 0
 current_drive_setter = None
+
+# Dome encoder state (raw quadrature counts, signed)
+encoder_position = 0
+encoder_last_state = 0
+
+# Dome closed-loop seek state
+dome_seek_stop_event = Event()
+dome_seek_thread = None
 
 # Audio file categories
 audio_files = {
@@ -202,6 +233,11 @@ GPIO.setup([
     RPWM_SCREW, LPWM_SCREW
 ], GPIO.OUT)
 
+# Dome encoder inputs (external pull-ups to 3.3V recommended; Pi's
+# internal pull-up enabled here as a backup for a defined idle state)
+GPIO.setup(ENCODER_A, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+GPIO.setup(ENCODER_B, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+
 # Drive motor PWM
 pwm_l_fwd = GPIO.PWM(RPWM_L, PWM_FREQ)
 pwm_l_rev = GPIO.PWM(LPWM_L, PWM_FREQ)
@@ -234,6 +270,35 @@ print("✅ BTS7960 dome motor initialized")
 print("✅ BTS7960 2-3-2 leg actuators initialized (Actuator A & B, independent)")
 print("✅ BTS7960 lead screw motor initialized")
 print("🔊 Audio system initialized (USB speaker)")
+
+# ============================================================
+# ===== DOME ENCODER QUADRATURE DECODE =====
+# Full 4x quadrature decode using a transition table keyed on
+# (previous 2-bit A/B state << 2 | new 2-bit A/B state). Any key
+# not in the table is a bounce/glitch (both bits changed at once
+# or a repeated state) and is ignored rather than mis-counted.
+# ============================================================
+_QUAD_DELTA = {
+    0b0001: 1, 0b0111: 1, 0b1110: 1, 0b1000: 1,
+    0b0010: -1, 0b0100: -1, 0b1101: -1, 0b1011: -1,
+}
+
+def _encoder_callback(channel):
+    global encoder_position, encoder_last_state
+    a = GPIO.input(ENCODER_A)
+    b = GPIO.input(ENCODER_B)
+    new_state = (a << 1) | b
+    with encoder_lock:
+        delta = _QUAD_DELTA.get((encoder_last_state << 2) | new_state, 0)
+        encoder_position += -delta if ENCODER_INVERT else delta
+        encoder_last_state = new_state
+
+# Capture the initial A/B state before enabling interrupts so the
+# first real transition doesn't get decoded against a wrong "0" default
+encoder_last_state = (GPIO.input(ENCODER_A) << 1) | GPIO.input(ENCODER_B)
+GPIO.add_event_detect(ENCODER_A, GPIO.BOTH, callback=_encoder_callback)
+GPIO.add_event_detect(ENCODER_B, GPIO.BOTH, callback=_encoder_callback)
+print("✅ Dome encoder initialized (quadrature decode, 560 counts/rev)")
 
 # ============================================================
 # ===== AUDIO FUNCTIONS =====
@@ -477,6 +542,72 @@ def rotate_dome_right(speed):
     set_moving(True)
 
 # ============================================================
+# ===== DOME ENCODER / CLOSED-LOOP POSITION CONTROL =====
+# get_dome_degrees() is unbounded (can exceed +/-360 as the dome
+# spins multiple times) - it's a relative count from whenever
+# zero_dome_position() was last called, not an absolute compass
+# heading. dome_rotate_by() uses this to rotate a relative amount
+# and auto-stop, slowing down as it approaches the target so it
+# doesn't overshoot.
+# ============================================================
+def get_dome_counts():
+    with encoder_lock:
+        return encoder_position
+
+def get_dome_degrees():
+    return (get_dome_counts() / DOME_COUNTS_PER_REV) * 360.0
+
+def zero_dome_position():
+    global encoder_position
+    with encoder_lock:
+        encoder_position = 0
+
+DOME_SEEK_TOLERANCE_DEG = 1.5   # close enough to stop
+DOME_SEEK_SLOW_ZONE_DEG = 15    # start slowing down this close to the target
+DOME_SEEK_MIN_SPEED = 20        # don't go slower than this - not enough torque below it
+DOME_SEEK_POLL = 0.02
+DOME_SEEK_TIMEOUT = 8.0         # safety cutoff - if the dome is binding or the encoder
+                                 # isn't reporting movement, don't drive the motor forever
+
+def _dome_seek_worker(target_degrees, speed):
+    speed = constrain_speed(speed)
+    start_time = time.time()
+    while not dome_seek_stop_event.is_set():
+        if time.time() - start_time > DOME_SEEK_TIMEOUT:
+            print("⚠️  Dome seek timed out - check encoder wiring and for mechanical binding")
+            break
+        remaining = target_degrees - get_dome_degrees()
+        if abs(remaining) <= DOME_SEEK_TOLERANCE_DEG:
+            break
+        step_speed = speed
+        if abs(remaining) < DOME_SEEK_SLOW_ZONE_DEG:
+            step_speed = max(DOME_SEEK_MIN_SPEED, int(speed * abs(remaining) / DOME_SEEK_SLOW_ZONE_DEG))
+        if remaining > 0:
+            rotate_dome_right(step_speed)
+        else:
+            rotate_dome_left(step_speed)
+        time.sleep(DOME_SEEK_POLL)
+    stop_dome()
+    current_state["dome_seeking"] = False
+
+def cancel_dome_seek():
+    """Stop any in-progress dome_rotate_by() seek. Safe to call even if none is running."""
+    dome_seek_stop_event.set()
+    if dome_seek_thread and dome_seek_thread.is_alive():
+        dome_seek_thread.join(timeout=0.3)
+    current_state["dome_seeking"] = False
+
+def dome_rotate_by(degrees, speed=DEFAULT_DOME_SPEED):
+    """Closed-loop: rotate the dome by a relative amount (+ = right, - = left) and auto-stop."""
+    global dome_seek_thread
+    cancel_dome_seek()
+    target = get_dome_degrees() + degrees
+    dome_seek_stop_event.clear()
+    current_state["dome_seeking"] = True
+    dome_seek_thread = Thread(target=_dome_seek_worker, args=(target, speed), daemon=True)
+    dome_seek_thread.start()
+
+# ============================================================
 # ===== 2-3-2 LEG ACTUATOR FUNCTIONS =====
 # Hold-to-move: extend/retract run for as long as the button or
 # key is held, giving direct manual control over how far the
@@ -542,6 +673,7 @@ def screw_down(speed=DEFAULT_SCREW_SPEED):
 # ============================================================
 def emergency_stop():
     brake_drive()
+    cancel_dome_seek()
     stop_dome()
     stop_actuators()
     stop_screw()
@@ -598,12 +730,18 @@ def move():
         stop_drive()
         return jsonify(status="error", message=str(e)), 500
 
+def _refresh_dome_state():
+    current_state["dome_degrees"] = round(get_dome_degrees(), 1)
+    current_state["dome_seeking"] = bool(dome_seek_thread and dome_seek_thread.is_alive())
+
 @app.route("/dome", methods=["POST"])
 def dome():
     try:
         data = request.get_json()
         direction = data.get("direction")
         speed = int(data.get("speed", DEFAULT_DOME_SPEED))
+
+        cancel_dome_seek()   # a manual command always overrides an in-progress goto
 
         if direction == "left":
             rotate_dome_left(speed)
@@ -614,10 +752,38 @@ def dome():
         else:
             return jsonify(status="error", message="Invalid dome direction"), 400
 
+        _refresh_dome_state()
         return jsonify(status="ok", state=current_state)
     except Exception as e:
         print(f"Error in dome endpoint: {e}")
         stop_dome()
+        return jsonify(status="error", message=str(e)), 500
+
+@app.route("/dome/position", methods=["GET"])
+def dome_position():
+    _refresh_dome_state()
+    return jsonify(status="ok", degrees=current_state["dome_degrees"], counts=get_dome_counts())
+
+@app.route("/dome/zero", methods=["POST"])
+def dome_zero():
+    cancel_dome_seek()
+    zero_dome_position()
+    _refresh_dome_state()
+    return jsonify(status="ok", degrees=current_state["dome_degrees"])
+
+@app.route("/dome/goto", methods=["POST"])
+def dome_goto():
+    """Closed-loop: rotate the dome by a relative number of degrees (+right / -left) and auto-stop."""
+    try:
+        data = request.get_json()
+        degrees = float(data.get("degrees", 0))
+        speed = int(data.get("speed", DEFAULT_DOME_SPEED))
+        dome_rotate_by(degrees, speed)
+        _refresh_dome_state()
+        return jsonify(status="ok", state=current_state)
+    except Exception as e:
+        print(f"Error in dome/goto endpoint: {e}")
+        cancel_dome_seek()
         return jsonify(status="error", message=str(e)), 500
 
 @app.route("/actuators", methods=["POST"])
@@ -668,6 +834,7 @@ def screw():
 
 @app.route("/status", methods=["GET"])
 def status():
+    _refresh_dome_state()
     return jsonify(state=current_state)
 
 @app.route("/volume", methods=["POST"])
